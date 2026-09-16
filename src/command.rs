@@ -590,11 +590,11 @@ impl VoxWorker {
 
     fn handle_track_end(&mut self) -> Result<()> {
         self.reconcile_duration();
-        self.state.reset_samples();
         let ended = self.current.take().map(|d| PathBuf::from(d.path()));
 
         match self.next.take() {
             Some(queued) => {
+                self.state.reset_samples();
                 if let Some(path) = ended {
                     self.emit(VoxEvent::TrackEnded {
                         path,
@@ -604,6 +604,11 @@ impl VoxWorker {
                 self.transition_to(queued)
             }
             None => {
+                // Don't reset the position counter here: the ring still holds
+                // the track's tail and the callback keeps counting it as it
+                // plays out. Zeroing now would report position 0 for a track
+                // that is still audible, which reads downstream as a track
+                // restarting. `stop_playback` resets once output is silent.
                 self.flush_resampler()?;
                 self.await_ring_playout();
                 if let Some(path) = ended {

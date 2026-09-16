@@ -12,11 +12,11 @@ categories = ["multimedia::audio"]
 exclude = ["tests/"]
 
 [dependencies]
-cpal =  "0.18.1" 
+cpal =  "0.18.2" 
 crossbeam-channel = "0.5.16"
 rtrb = "0.3.4"
 rubato = "3.0.0"
-symphonia = { version = "0.6.0", features = [ "aac", "aiff", "alac", "isomp4", "mp3" ] }
+symphonia = { version = "0.6.1", features = [ "aac", "aiff", "alac", "isomp4", "mp3" ] }
 symphonia-adapter-libopus = { version = "0.3.0", optional = true }
 thiserror = "2.0.18"
 

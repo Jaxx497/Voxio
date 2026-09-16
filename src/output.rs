@@ -5,7 +5,7 @@ use crate::{
     tap::{self, TapReader},
 };
 use cpal::{
-    Stream, StreamConfig,
+    ErrorKind, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use crossbeam_channel::{Receiver, Sender};
@@ -73,12 +73,12 @@ pub(crate) fn spawn(
 
         while let Ok(msg) = ctrl.recv() {
             let OutputControl::Rebuild(reason) = msg else {
-                drop_stream(current.take());
+                drop(current.take());
                 return;
             };
 
             state.set_rebuilding(true);
-            drop_stream(current.take()); // drop old stream first; cpal joins its audio thread
+            drop(current.take()); // drop old stream first; cpal joins its audio thread
 
             // Drain duplicate Rebuilds queued by the old stream's error callback
             // (it can fire repeatedly before the join completes). Stop at, never
@@ -125,17 +125,19 @@ pub(crate) fn spawn(
             }
         }
 
-        // Control channel closed without a Shutdown (all senders dropped); guard
-        // this teardown too — cpal can panic dropping a stream on a gone device.
-        drop_stream(current.take());
+        // Control channel closed without a Shutdown (all senders dropped).
+        drop(current.take());
     })
 }
 
 /// Run `f`, catching panics, with the panic hook silenced for its duration.
 ///
-/// cpal `.unwrap()`s WASAPI calls on a lost device. `catch_unwind` stops the crash
-/// but the hook still prints the backtrace first; we suppress it only for this
-/// build/teardown window, then restore the host app's hook.
+/// cpal still `.unwrap()`s some WASAPI calls along the *build* path — endpoint
+/// enumeration, `GetId`, the property store, `CreateEvent` — which fail once the
+/// device is gone. `catch_unwind` stops the crash but the hook still prints the
+/// backtrace first; we suppress it only for this build window, then restore the
+/// host app's hook. (Teardown needs no such guard: cpal 0.18.2 made `Stream`'s
+/// `drop`, `play`, and `pause` panic-free on a lost device.)
 fn quietly<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
     let prev = panic::take_hook();
     panic::set_hook(Box::new(|_| {}));
@@ -164,13 +166,27 @@ fn install_caught(
     )
 }
 
-/// Drop a cpal stream without its teardown taking down the caller: `Stream::drop`
-/// `.unwrap()`s a `SetEvent` that returns `E_HANDLE` once the device is unplugged.
-/// We're discarding it anyway, so swallow the panic.
-fn drop_stream(stream: Option<Stream>) {
-    if let Some(s) = stream {
-        let _ = quietly(move || drop(s));
-    }
+/// Does this stream error mean the stream is dead and needs rebuilding?
+///
+/// A rebuild costs an audible gap, so only kinds that actually invalidate the
+/// stream earn one. The exceptions all leave a working stream behind:
+///
+/// - `Xrun` — a glitch the backend already recovered from (ALSA re-`prepare()`s
+///   the PCM before handing us the error). cpal 0.18.2 started reporting these
+///   on CoreAudio, WASAPI capture, PipeWire, and AAudio as well, so rebuilding
+///   on them would now tear the device down on every load spike.
+/// - `DeviceChanged` — cpal rerouted the stream itself; it is still running.
+/// - `RealtimeDenied` — advisory: scheduling promotion was refused, playback
+///   continues (possibly glitchier).
+///
+/// Unknown kinds rebuild, matching the old blanket behaviour. If one of the
+/// exceptions above really did kill the stream, the watchdog's zombie detection
+/// still catches the stalled callback and rebuilds.
+fn is_stream_fatal(kind: ErrorKind) -> bool {
+    !matches!(
+        kind,
+        ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied
+    )
 }
 
 /// Resolve the system default output to a *concrete* enumerated device.
@@ -321,10 +337,13 @@ fn build_stream(
             },
             // ponytail: best-effort error-path send, not RT-critical. The error
             // callback can run on cpal's audio thread; unbounded send may
-            // allocate, but this path is terminal/rare. Routes hard-loss
-            // recovery directly instead of flagging an atomic the watchdog polls.
-            move |_e| {
-                let _ = err_ctrl.send(OutputControl::Rebuild(RebindReason::HardLoss));
+            // allocate, but we only send on a stream-fatal kind, which is
+            // terminal/rare. Routes hard-loss recovery directly instead of
+            // flagging an atomic the watchdog polls.
+            move |e: cpal::Error| {
+                if is_stream_fatal(e.kind()) {
+                    let _ = err_ctrl.send(OutputControl::Rebuild(RebindReason::HardLoss));
+                }
             },
             None,
         )
@@ -345,4 +364,36 @@ fn build_stream(
             channels: output_channels,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_stream_errors_do_not_rebuild() {
+        // The stream survives these, so tearing it down would cost an audible
+        // gap for nothing. cpal 0.18.2 widened Xrun reporting to CoreAudio,
+        // WASAPI, PipeWire, and AAudio, making this the common case under load.
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::DeviceChanged,
+            ErrorKind::RealtimeDenied,
+        ] {
+            assert!(!is_stream_fatal(kind), "{kind:?} should not rebuild");
+        }
+    }
+
+    #[test]
+    fn dead_stream_errors_rebuild() {
+        for kind in [
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::DeviceBusy,
+            ErrorKind::BackendError,
+            ErrorKind::Other,
+        ] {
+            assert!(is_stream_fatal(kind), "{kind:?} should rebuild");
+        }
+    }
 }

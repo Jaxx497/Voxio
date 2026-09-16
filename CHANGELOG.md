@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.4] - Volume Adjuster & Example Fixes
+
+### Changed:
+  - *(deps)* Bumped `cpal` to 0.18.2
+  - *(deps)* Bumped `symphonia` to 0.6.1.
+  - `duration_secs` uses symphonia's new `TimeBase::calc_duration`
+
+### Fixed:
+  - `position()` no longer resets while a track's tail is still playing. 
+  - *(watchdog)* Transient stream errors no longer trigger a device rebuild. 
+
+### Removed:
+  - *(watchdog)* The panic guard around output stream teardown. 
+
 ## [0.2.3] - Volume Adjuster & Example Fixes
 
 *Minor fixes for the recently implemented volume adjustment.*

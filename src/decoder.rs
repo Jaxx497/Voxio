@@ -22,7 +22,7 @@ use symphonia::{
         },
         io::MediaSourceStream,
         meta::{MetadataOptions, StandardTag},
-        units::{Duration as UnitsDuration, Time, TimeBase, Timestamp},
+        units::{Duration as UnitsDuration, Time, TimeBase},
     },
     default::{get_probe, register_enabled_codecs},
 };
@@ -513,8 +513,7 @@ impl VoxDecoder {
 
 /// Convert a timebase-unit duration into seconds.
 fn duration_secs(tb: Option<TimeBase>, dur: Option<UnitsDuration>) -> Option<f64> {
-    let ts = dur?.timestamp_from(Timestamp::ZERO)?;
-    tb?.calc_time(ts).map(|t| t.as_secs_f64())
+    tb?.calc_duration(dur?).map(|t| t.as_secs_f64())
 }
 
 /// Collect ReplayGain tags from the media-level and per-track metadata.
