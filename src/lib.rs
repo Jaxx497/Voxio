@@ -36,10 +36,8 @@ mod scan;
 mod state;
 mod tap;
 mod watchdog;
-#[cfg(feature = "waveform")]
 mod waveform;
 
-#[cfg(feature = "waveform")]
 pub use crate::waveform::{BinMetric, Waveform, WaveformOptions};
 use crate::{
     command::{SeekPosition, VoxCommand},

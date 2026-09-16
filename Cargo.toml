@@ -1,6 +1,6 @@
 [package]
 name = "voxio"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Jaxx497"]
@@ -13,27 +13,23 @@ exclude = ["tests/"]
 
 [dependencies]
 cpal =  "0.18.2" 
-crossbeam-channel = "0.5.16"
-rtrb = "0.3.4"
-rubato = "3.0.0"
+crossbeam-channel = "0.5.17"
+rtrb = "0.4.0"
+rubato = "5.0.0"
 symphonia = { version = "0.6.1", features = [ "aac", "aiff", "alac", "isomp4", "mp3" ] }
 symphonia-adapter-libopus = { version = "0.3.0", optional = true }
-thiserror = "2.0.18"
+thiserror = "2.0.20"
 
 [features]
 default = ["opus"]
 opus = ["dep:symphonia-adapter-libopus"]
-# Waveform extraction (`voxio::waveform`). Opt-in; adds no dependencies.
+# Deprecated no-op. `voxio::waveform` is unconditional as of 0.2.4; this entry
+# only keeps `features = ["waveform"]` resolving for existing users. Dropping at 0.3.0
 waveform = []
 
 [dev-dependencies]
 crossterm = "0.29.0"
 ratatui = "0.30.2"
-
-# Interactive voxio waveform viewer; needs the feature.
-[[example]]
-name = "draw_waveform"
-required-features = ["waveform"]
 
 [profile.dev.package."*"]
 opt-level = 3

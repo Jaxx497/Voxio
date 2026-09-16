@@ -1,11 +1,15 @@
 # Changelog
 
-## [0.2.4] - Volume Adjuster & Example Fixes
+## [0.2.4] - Dependency Refresh & Playback Fixes
 
 ### Changed:
-  - *(deps)* Bumped `cpal` to 0.18.2
-  - *(deps)* Bumped `symphonia` to 0.6.1.
+  - depdenency bumps
   - `duration_secs` uses symphonia's new `TimeBase::calc_duration`
+
+### Added:
+  - `voxio::waveform` is now unconditional; the `waveform` feature is a no-op
+    kept so existing `features = ["waveform"]` entries still resolve. It gated
+    no dependencies and hid the types from docs.rs.
 
 ### Fixed:
   - `position()` no longer resets while a track's tail is still playing. 

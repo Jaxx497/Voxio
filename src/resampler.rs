@@ -2,7 +2,6 @@ use crate::error::VoxError;
 use rubato::{Fft, FixedSync, Resampler, audioadapter_buffers::direct::InterleavedSlice};
 
 const RESAMPLER_CHUNK_SIZE: usize = 1024;
-const RESAMPLER_SUBCHUNK_SIZE: usize = 2;
 
 /// Wrapper around Rubato's FFT resampler. Returns None when no conversion is needed.
 pub(crate) struct VoxResampler {
@@ -26,7 +25,6 @@ impl VoxResampler {
             input_rate as usize,
             output_rate as usize,
             RESAMPLER_CHUNK_SIZE,
-            RESAMPLER_SUBCHUNK_SIZE,
             channels,
             FixedSync::Input,
         )
