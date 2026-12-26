@@ -39,6 +39,7 @@ fn run(path: String, epoch: u64, state: &SharedState, events: &Sender<VoxEvent>)
         return;
     }
     publish_correction(state, events, PathBuf::from(path), secs);
+    state.set_duration_resolved(epoch);
 }
 
 /// Store `secs` and emit [`VoxEvent::DurationResolved`], but only when it differs

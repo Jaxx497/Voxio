@@ -116,7 +116,7 @@ impl VoxEvents {
         loop {
             match self.rx.recv_timeout(tick) {
                 Ok(ev) => return Some(ev),
-                Err(RecvTimeoutError::Timeout) if self.state.is_active() => {}
+                Err(RecvTimeoutError::Timeout) if self.state.is_engaged() => {}
                 _ => return self.rx.try_recv().ok(),
             }
         }

@@ -1,5 +1,31 @@
 # Changelog
 
+Nothing too fancy here today folks, just a good round of hardening the decoder.
+There weren't many pops before, but there should be far less now. 
+
+## [0.2.5] - Hardened Decoder & Reduced Pops
+
+### Fixed:
+  - Gapless: position, duration, and track events switch when the next track is
+    heard; AAC gaps, channel-count changes, and late `set_next` calls are handled
+  - Seeks land on the exact frame in every format (WebM could be seconds off)
+  - Headerless MP3s no longer stop early when their estimated length is too short
+  - Clicks on pause, resume, seek, stop, and skip (now short fades)
+  - Crackle on loud tracks (soft clip instead of hard clip)
+  - Surround tracks keep their centre and surround channels on stereo devices
+  - ReplayGain respects peaks above 1.0 and changes gain without clicking
+  - Freezes and lost position after some device rebuilds
+  - `is_active()` stays true through `stop()` followed by `play()`
+  - `set_volume(NaN)` no longer silences output
+  - A decoder panic fails the track instead of ending playback for good
+
+### Changed:
+  - Pause, stop, and seek respond faster, and queued commands coalesce
+  - `set_next` after the track has ended emits `Error(NotActive)`, not `NextReady`
+  - The visualization tap includes fades and silence
+  - Surround tracks play quieter on stereo (about 7.7 dB for 5.1) to avoid clipping
+  - Fewer decoder thread wakeups
+
 ## [0.2.4] - Dependency Refresh & Playback Fixes
 
 ### Changed:

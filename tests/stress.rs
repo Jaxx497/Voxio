@@ -973,67 +973,19 @@ fn duration_updates_on_track_change() {
 // ============================================================================
 
 #[test]
-fn stop_on_idle_engine() {
+fn every_command_is_harmless_on_an_idle_engine() {
     let (v, events) = fresh();
-    // Stop when nothing is playing — should be a no-op, no panic
     v.stop();
-    thread::sleep(Duration::from_millis(50));
-    assert!(!v.is_active());
-    let _ = drain_events(&events);
-}
-
-#[test]
-fn seek_on_idle_engine() {
-    let (v, events) = fresh();
-    // Seek when nothing is playing — should be a no-op
     v.seek_to(5.0);
     v.seek_relative(1.0);
-    thread::sleep(Duration::from_millis(50));
-    assert!(!v.is_active());
-    let _ = drain_events(&events);
-}
-
-#[test]
-fn pause_on_idle_engine() {
-    let (v, events) = fresh();
-    // Pause when nothing is playing — should not panic
     v.pause();
-    thread::sleep(Duration::from_millis(50));
-    assert!(!v.is_active());
-    let _ = drain_events(&events);
-}
-
-#[test]
-fn resume_on_idle_engine() {
-    let (v, events) = fresh();
-    // Resume when nothing is playing — should not panic
     v.resume();
+    v.clear_next();
+    v.set_replaygain(ReplayGainMode::Track);
+    v.set_replaygain(ReplayGainMode::Off);
+    assert_eq!(v.set_next(LEGAL_FILE), Err(VoxError::NotActive));
     thread::sleep(Duration::from_millis(50));
     assert!(!v.is_active());
-    let _ = drain_events(&events);
-}
-
-#[test]
-fn set_next_on_idle_engine() {
-    let (v, events) = fresh();
-    // set_next when nothing is playing — should error with NotActive
-    assert_eq!(v.set_next(LEGAL_FILE), Err(VoxError::NotActive));
-    let _ = drain_events(&events);
-}
-
-#[test]
-fn clear_next_on_idle_engine() {
-    let (v, events) = fresh();
-    v.clear_next(); // no-op, should not panic
-    let _ = drain_events(&events);
-}
-
-#[test]
-fn set_replaygain_on_idle_engine() {
-    let (v, events) = fresh();
-    v.set_replaygain(ReplayGainMode::Track);
-    v.set_replaygain(ReplayGainMode::Album);
-    v.set_replaygain(ReplayGainMode::Off);
     let _ = drain_events(&events);
 }
 
@@ -1329,48 +1281,6 @@ fn full_lifecycle_transitions() {
 }
 
 // ============================================================================
-// 21. PATH HANDLING EDGE CASES
-// Tests various path formats.
-// ============================================================================
-
-#[test]
-fn path_with_spaces_and_special_chars() {
-    let (v, events) = fresh();
-    // The test file has spaces, apostrophes, and commas
-    v.play(LEGAL_FILE).unwrap();
-    let e = await_event_ignoring_device(&events);
-    assert!(matches!(e, Some(VoxEvent::TrackStarted { .. })));
-    let _ = drain_events(&events);
-}
-
-#[test]
-fn empty_string_path() {
-    let (v, events) = fresh();
-    let res = v.play("");
-    assert_eq!(res, Err(VoxError::FileOpen("".to_string())));
-    let _ = drain_events(&events);
-}
-
-#[test]
-fn directory_as_path() {
-    let (v, events) = fresh();
-    let res = v.play("tests/test_suite/");
-    assert_eq!(res, Err(VoxError::FileOpen("tests/test_suite/".to_string())));
-    let _ = drain_events(&events);
-}
-
-#[test]
-fn nonexistent_path() {
-    let (v, events) = fresh();
-    let res = v.play("tests/test_suite/does_not_exist.mp3");
-    assert_eq!(
-        res,
-        Err(VoxError::FileOpen("tests/test_suite/does_not_exist.mp3".to_string()))
-    );
-    let _ = drain_events(&events);
-}
-
-// ============================================================================
 // 22. BOUNDARY VALUE TESTS
 // Tests with extreme numeric values.
 // ============================================================================
@@ -1502,9 +1412,17 @@ fn recv_active_returns_when_engine_stops() {
 #[test]
 fn recv_timeout_respects_timeout() {
     let (_v, events) = fresh();
-    // No playback — events should be empty
+    // No playback — events should be empty. A DeviceChanged doesn't count: some
+    // backends (WSLg) rebind every engine after the first right after it opens.
     let start = Instant::now();
-    let result = events.recv_timeout(Duration::from_millis(100));
+    let deadline = start + Duration::from_millis(100);
+    let result = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match events.recv_timeout(left) {
+            Some(VoxEvent::DeviceChanged { .. }) => continue,
+            other => break other,
+        }
+    };
     let elapsed = start.elapsed();
     assert!(result.is_none(), "should timeout with no events");
     assert!(

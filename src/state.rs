@@ -3,12 +3,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 #[derive(Default)]
 pub(crate) struct SharedState {
     active: AtomicBool, // is a track loaded?
+    plays_pending: AtomicU32, // `play` calls the worker has yet to act on
     paused: AtomicBool,
     samples_played: AtomicU64, // playback position, in output samples
     seek_pending: AtomicBool,  // a seek is in progress
     seek_epoch: AtomicU64,     // bumped per seek; pairs with seek_ack
     seek_ack: AtomicU64,       // callback's "I drained the stale audio" signal
     duration_micros: AtomicU64,
+    resolved_epoch: AtomicU64, // track whose estimated duration a scan has settled
     track_epoch: AtomicU64, // bumped per track; invalidates stale duration scans
     callback_count: AtomicU64, // heartbeat — the watchdog reads this
     rebuilding: AtomicBool, // stream is being rebuilt
@@ -17,13 +19,18 @@ pub(crate) struct SharedState {
     output_rate: AtomicU32,
     output_channels: AtomicUsize,
     volume: AtomicU32, // perceptual volume as f32 bits; init'd to 1.0 by the engine
+    /// Gapless boundary as a ring read index + 1 (0 = none). The callback zeroes
+    /// position when its reads pass it — i.e. when the next track becomes audible.
+    handoff_at: AtomicU64,
+    /// The next track's duration, published together with the position reset.
+    handoff_duration_micros: AtomicU64,
 }
 
 /// Perceptual → linear-gain taper. A raw multiply is linear gain, which sounds
 /// abrupt at low fader positions; a square law approximates the ear's response,
 /// so equal slider steps feel like equal loudness steps. Unity (1.0) maps to
 /// unity gain; the 1.5 max maps to 2.25 linear (+7 dB), which clips hot material
-/// — the output callback hard-clips to [-1, 1] so those peaks stay well-defined.
+/// — the output callback soft-clips those peaks.
 fn volume_to_gain(v: f32) -> f32 {
     v * v
 }
@@ -31,6 +38,13 @@ fn volume_to_gain(v: f32) -> f32 {
 impl SharedState {
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    /// Playing, or about to: covers a `play` still in the queue, which `active`
+    /// can't — a stop or track end ahead of it would clear the flag.
+    pub(crate) fn is_engaged(&self) -> bool {
+        // Pending first: the worker sets `active` before it settles a play.
+        self.plays_pending.load(Ordering::Acquire) > 0 || self.is_active()
     }
 
     pub(crate) fn is_paused(&self) -> bool {
@@ -73,6 +87,16 @@ impl SharedState {
         self.active.store(val, Ordering::Release);
     }
 
+    /// A `play` was queued; balanced by [`settle_plays`](Self::settle_plays).
+    pub(crate) fn queue_play(&self) {
+        self.plays_pending.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// `n` queued plays have been acted on, superseded, or never sent.
+    pub(crate) fn settle_plays(&self, n: u32) {
+        self.plays_pending.fetch_sub(n, Ordering::AcqRel);
+    }
+
     /// Set paused status of player. Only the decoder worker writes this.
     pub(crate) fn set_paused(&self, val: bool) {
         self.paused.store(val, Ordering::Relaxed);
@@ -110,6 +134,16 @@ impl SharedState {
         self.track_epoch.load(Ordering::Acquire)
     }
 
+    /// A scan has settled the duration of track `epoch`.
+    pub(crate) fn set_duration_resolved(&self, epoch: u64) {
+        self.resolved_epoch.store(epoch, Ordering::Release);
+    }
+
+    /// Has a scan settled the current track's duration?
+    pub(crate) fn duration_resolved(&self) -> bool {
+        self.resolved_epoch.load(Ordering::Acquire) == self.track_epoch()
+    }
+
     /// Record the live output format; called by the supervisor on (re)build
     pub(crate) fn set_output_format(&self, rate: u32, channels: usize) {
         self.output_rate.store(rate, Ordering::Release);
@@ -127,8 +161,12 @@ impl SharedState {
     }
 
     /// Set the perceptual volume, clamped to `0.0..=1.5`. Read live by the audio
-    /// callback, so it takes effect immediately (even while paused).
+    /// callback, so it takes effect immediately (even while paused). NaN is
+    /// ignored: it would stick in the callback's smoothed gain for good.
     pub(crate) fn set_volume(&self, v: f32) {
+        if v.is_nan() {
+            return;
+        }
         let clamped = v.clamp(0.0, 1.5);
         self.volume.store(clamped.to_bits(), Ordering::Relaxed);
     }
@@ -170,6 +208,45 @@ impl SharedState {
     /// Has the audio callback drained the ring for the current epoch?
     pub(crate) fn seek_acked(&self) -> bool {
         self.seek_ack.load(Ordering::Acquire) == self.seek_epoch()
+    }
+
+    // ======================
+    //      Gapless Handoff
+    // ======================
+
+    /// Arm a gapless boundary at ring read index `at` (samples ever read from
+    /// the current ring, drains included), where the duration becomes `secs`.
+    pub(crate) fn set_handoff(&self, at: u64, secs: f64) {
+        self.handoff_duration_micros
+            .store((secs * 1_000_000.0) as u64, Ordering::Relaxed);
+        self.handoff_at.store(at + 1, Ordering::Release);
+    }
+
+    pub(crate) fn clear_handoff(&self) {
+        self.handoff_at.store(0, Ordering::Release);
+    }
+
+    /// Is a boundary armed that the callback has not yet played past?
+    pub(crate) fn handoff_pending(&self) -> bool {
+        self.handoff_at.load(Ordering::Acquire) != 0
+    }
+
+    /// Callback side: once `read` (the ring read index after this callback)
+    /// reaches the armed boundary, disarm it, switch to the next track's
+    /// duration, and return how many samples of it have already been read.
+    pub(crate) fn cross_handoff(&self, read: u64) -> Option<u64> {
+        let armed = self.handoff_at.load(Ordering::Acquire);
+        if armed == 0 || read < armed - 1 {
+            return None;
+        }
+        self.handoff_at
+            .compare_exchange(armed, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|_| {
+                let micros = self.handoff_duration_micros.load(Ordering::Relaxed);
+                self.duration_micros.store(micros, Ordering::Release);
+                read - (armed - 1)
+            })
     }
 
     // ==========================
@@ -279,8 +356,39 @@ mod tests {
         assert_eq!(s.volume(), 1.5);
         assert!((s.volume_gain() - 2.25).abs() < 1e-6); // max maps to +7 dB
 
+        s.set_volume(f32::NAN); // ignored
+        assert_eq!(s.volume(), 1.5);
+
         s.set_volume(0.5);
         assert!((s.volume_gain() - 0.25).abs() < 1e-6); // square-law taper
+    }
+
+    #[test]
+    fn handoff_crosses_once_at_boundary() {
+        let s = SharedState::default();
+        assert_eq!(s.cross_handoff(100), None); // nothing armed
+        s.set_handoff(500, 3.0);
+        assert!(s.handoff_pending());
+        assert_eq!(s.cross_handoff(499), None); // old track still playing
+        assert_eq!(s.cross_handoff(520), Some(20)); // 20 samples into the next
+        assert_eq!(s.get_duration_secs(), 3.0); // duration switches with it
+        assert!(!s.handoff_pending());
+        assert_eq!(s.cross_handoff(600), None); // disarmed
+        s.set_handoff(0, 1.0);
+        assert_eq!(s.cross_handoff(0), Some(0)); // boundary at the read point
+    }
+
+    #[test]
+    fn queued_play_survives_a_stop() {
+        let s = SharedState::default();
+        s.queue_play();
+        s.set_active(false); // the stop ahead of it
+        assert!(s.is_engaged() && !s.is_active());
+        s.set_active(true);
+        s.settle_plays(1);
+        assert!(s.is_engaged());
+        s.set_active(false);
+        assert!(!s.is_engaged());
     }
 
     #[test]

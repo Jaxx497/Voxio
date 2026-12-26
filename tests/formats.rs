@@ -224,71 +224,48 @@ fn replaygain_does_not_break_any_format() {
 // CROSS-FORMAT GAPLESS: transition between different codecs.
 // ============================================================================
 
-#[test]
-fn cross_format_gapless_mp3_to_flac() {
+/// Queue `next`, then seek past the end of `first`: the engine must hand off
+/// gaplessly — the first track ends at end of stream and `next` starts as a
+/// gapless continuation, in that order.
+fn assert_cross_format_gapless(first: &str, next: &str) {
     let (vox, events) = Vox::new().expect("engine init");
-    vox.play(MP3).unwrap();
+    vox.play(first).unwrap();
     let _ = await_track_started(&events);
-    vox.set_next(FLAC).unwrap();
+    vox.set_next(next).unwrap();
+    let e = await_track_started(&events);
+    assert!(matches!(e, Some(VoxEvent::NextReady { .. })), "{first}: {e:?}");
 
-    // Seek past end to force immediate gapless transition
     let dur = vox.duration().as_secs_f64();
     vox.seek_to(dur + 1.0);
 
     let e = await_track_started(&events);
     assert!(
-        matches!(e, Some(VoxEvent::TrackEnded { reason: voxio::EndReason::EndOfStream, .. }) | Some(VoxEvent::TrackStarted { .. })),
-        "expected gapless transition mp3->flac, got {e:?}"
+        matches!(e, Some(VoxEvent::TrackEnded { reason: voxio::EndReason::EndOfStream, .. })),
+        "{first} -> {next}: expected TrackEnded(EndOfStream), got {e:?}"
     );
+    let e = await_track_started(&events);
+    assert!(
+        matches!(e, Some(VoxEvent::TrackStarted { reason: voxio::StartReason::Gapless, .. })),
+        "{first} -> {next}: expected TrackStarted(Gapless), got {e:?}"
+    );
+}
+
+#[test]
+fn cross_format_gapless_mp3_to_flac() {
+    assert_cross_format_gapless(MP3, FLAC);
 }
 
 #[test]
 fn cross_format_gapless_wav_to_opus() {
-    let (vox, events) = Vox::new().expect("engine init");
-    vox.play(WAV).unwrap();
-    let _ = await_track_started(&events);
-    vox.set_next(OPUS).unwrap();
-
-    let dur = vox.duration().as_secs_f64();
-    vox.seek_to(dur + 1.0);
-
-    let e = await_track_started(&events);
-    assert!(
-        matches!(e, Some(VoxEvent::TrackEnded { .. }) | Some(VoxEvent::TrackStarted { .. })),
-        "expected gapless transition wav->opus, got {e:?}"
-    );
+    assert_cross_format_gapless(WAV, OPUS);
 }
 
 #[test]
 fn cross_format_gapless_ogg_to_aac() {
-    let (vox, events) = Vox::new().expect("engine init");
-    vox.play(OGG_VORBIS).unwrap();
-    let _ = await_track_started(&events);
-    vox.set_next(AAC_M4A).unwrap();
-
-    let dur = vox.duration().as_secs_f64();
-    vox.seek_to(dur + 1.0);
-
-    let e = await_track_started(&events);
-    assert!(
-        matches!(e, Some(VoxEvent::TrackEnded { .. }) | Some(VoxEvent::TrackStarted { .. })),
-        "expected gapless transition ogg->aac, got {e:?}"
-    );
+    assert_cross_format_gapless(OGG_VORBIS, AAC_M4A);
 }
 
 #[test]
 fn cross_format_gapless_aiff_to_alac() {
-    let (vox, events) = Vox::new().expect("engine init");
-    vox.play(AIFF).unwrap();
-    let _ = await_track_started(&events);
-    vox.set_next(ALAC_M4A).unwrap();
-
-    let dur = vox.duration().as_secs_f64();
-    vox.seek_to(dur + 1.0);
-
-    let e = await_track_started(&events);
-    assert!(
-        matches!(e, Some(VoxEvent::TrackEnded { .. }) | Some(VoxEvent::TrackStarted { .. })),
-        "expected gapless transition aiff->alac, got {e:?}"
-    );
+    assert_cross_format_gapless(AIFF, ALAC_M4A);
 }

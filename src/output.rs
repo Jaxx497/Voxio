@@ -11,13 +11,21 @@ use cpal::{
 use crossbeam_channel::{Receiver, Sender};
 use rtrb::{Producer, RingBuffer};
 use std::{
+    cell::Cell,
     panic::{self, AssertUnwindSafe},
-    sync::Arc,
+    sync::{Arc, Once},
     thread::{self, JoinHandle},
     time::Duration,
 };
 
-const SEEK_FADE_MS: usize = 30;
+/// Fade-in whenever audio resumes (play, resume, seek, rebuild, underrun).
+const FADE_IN_MS: f32 = 30.0;
+/// Fade-out whenever audio stops (pause, seek, stop, skip), taken from audio
+/// already in the ring; a seek's drain/ack waits for it. Longer than a bass
+/// cycle: cutting low end faster than that thumps even with a smooth curve.
+const FADE_OUT_MS: f32 = 20.0;
+/// Where soft clipping starts (≈ -0.45 dBFS). Below it samples pass untouched.
+const SOFT_KNEE: f32 = 0.95;
 /// One-pole smoothing time for volume changes. Long enough that a slider drag
 /// can't click, short enough to feel responsive.
 const VOLUME_RAMP_MS: f32 = 15.0;
@@ -130,19 +138,33 @@ pub(crate) fn spawn(
     })
 }
 
-/// Run `f`, catching panics, with the panic hook silenced for its duration.
+thread_local! {
+    /// Is this thread inside [`quietly`]?
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f`, catching panics without printing them.
 ///
-/// cpal still `.unwrap()`s some WASAPI calls along the *build* path — endpoint
-/// enumeration, `GetId`, the property store, `CreateEvent` — which fail once the
-/// device is gone. `catch_unwind` stops the crash but the hook still prints the
-/// backtrace first; we suppress it only for this build window, then restore the
-/// host app's hook. (Teardown needs no such guard: cpal 0.18.2 made `Stream`'s
-/// `drop`, `play`, and `pause` panic-free on a lost device.)
-fn quietly<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
-    let prev = panic::take_hook();
-    panic::set_hook(Box::new(|_| {}));
+/// cpal still `.unwrap()`s some WASAPI calls — endpoint enumeration, `GetId`, the
+/// property store, `CreateEvent` — which fail once the device is gone.
+/// `catch_unwind` stops the crash but the hook still prints the backtrace first,
+/// so the first call wraps the host app's hook in one that skips this thread
+/// while it is in here; every other thread's panics still reach the app's hook.
+/// (Teardown needs no such guard: cpal 0.18.2 made `Stream`'s `drop`, `play`, and
+/// `pause` panic-free on a lost device.)
+pub(crate) fn quietly<R>(f: impl FnOnce() -> R) -> thread::Result<R> {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let prev = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if !QUIET.get() {
+                prev(info);
+            }
+        }));
+    });
+    QUIET.set(true);
     let result = panic::catch_unwind(AssertUnwindSafe(f));
-    panic::set_hook(prev);
+    QUIET.set(false);
     result
 }
 
@@ -164,6 +186,34 @@ fn install_caught(
             ))
         },
     )
+}
+
+/// Raised-cosine fade gain for phase `p` in [0, 1]: flat at both ends, so the
+/// ramp has no corners to tick, unlike a linear fade. Exactly 1 when done, so
+/// steady playback stays bit-identical.
+#[inline]
+fn fade_curve(p: f32) -> f32 {
+    if p >= 1.0 {
+        return 1.0;
+    }
+    0.5 - 0.5 * (std::f32::consts::PI * p).cos()
+}
+
+/// Soft clip: identity up to [`SOFT_KNEE`], then a tanh curve that meets it with
+/// matching slope and approaches ±1. Peaks that would hard-clip — resampler
+/// overshoot on hot masters, decoder overshoot, volume boost — round off
+/// instead of cracking.
+///
+/// ponytail: memoryless curve, so a heavily boosted signal still distorts (just
+/// smoothly); a look-ahead limiter is the upgrade if that ever matters.
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= SOFT_KNEE {
+        return x;
+    }
+    let room = 1.0 - SOFT_KNEE;
+    (SOFT_KNEE + room * ((a - SOFT_KNEE) / room).tanh()).copysign(x)
 }
 
 /// Does this stream error mean the stream is dead and needs rebuilding?
@@ -261,9 +311,15 @@ fn build_stream(
 
     let cb_state = Arc::clone(state);
     let err_ctrl = ctrl_tx.clone();
-    let mut was_seeking = false;
-    let fade_total = output_rate as usize * output_channels * SEEK_FADE_MS / 1000;
-    let mut fade_remaining: usize = 0;
+    // Fade phase, 0 = silent, 1 = full: rises while playing, falls while not,
+    // so a fade reversed midway (pause → resume) never steps. A fresh stream
+    // starts silent and fades in, like any other return to playback.
+    let mut fade: f32 = 0.0;
+    let fade_in_step = 1000.0 / (output_rate as f32 * FADE_IN_MS);
+    let fade_out_step = 1000.0 / (output_rate as f32 * FADE_OUT_MS);
+    // Samples ever read from this ring (drains included) — the same index the
+    // worker counts writes in, so a gapless boundary lands on the exact sample.
+    let mut read_total: u64 = 0;
 
     // Per-sample one-pole toward the live target gain. Seed from the current
     // volume so a rebuild mid-playback doesn't ramp up from silence.
@@ -281,8 +337,48 @@ fn build_stream(
                 let stopped = !cb_state.is_active();
                 let is_inactive = cb_state.is_paused() || stopped || is_seeking || is_rebuilding;
 
+                let target_gain = cb_state.volume_gain();
+
                 if is_inactive {
-                    if is_seeking || is_rebuilding || stopped {
+                    data.fill(0.0);
+                    // Leaving playback: ramp out over audio already queued
+                    // rather than cutting mid-waveform (the click on pause, seek,
+                    // stop, and skip).
+                    if fade > 0.0 {
+                        let frames = (consumer.slots() / output_channels)
+                            .min(data.len() / output_channels)
+                            .min((fade / fade_out_step).ceil() as usize);
+                        let n = frames * output_channels;
+                        if n > 0
+                            && let Ok(chunk) = consumer.read_chunk(n)
+                        {
+                            let (first, second) = chunk.as_slices();
+                            let mut env = 0.0;
+                            for (i, &s) in first.iter().chain(second.iter()).enumerate() {
+                                if i % output_channels == 0 {
+                                    fade = (fade - fade_out_step).max(0.0);
+                                    env = fade_curve(fade);
+                                    current_gain += (target_gain - current_gain) * vol_coeff;
+                                }
+                                data[i] = soft_clip(s * env * current_gain);
+                            }
+                            chunk.commit_all();
+                            read_total += n as u64;
+                            // A pause keeps its place, so those samples were heard;
+                            // seek/stop/rebuild reposition (or end) anyway.
+                            if !(is_seeking || is_rebuilding || stopped) {
+                                match cb_state.cross_handoff(read_total) {
+                                    Some(into_next) => cb_state.set_samples(into_next),
+                                    None => cb_state.add_samples(n as u64),
+                                }
+                            }
+                        }
+                        if consumer.slots() < output_channels {
+                            fade = 0.0; // nothing left to ramp
+                        }
+                    }
+                    // Drain and ack only once the fade-out has played.
+                    if fade == 0.0 && (is_seeking || is_rebuilding || stopped) {
                         let epoch = cb_state.seek_epoch();
                         if !is_seeking || !cb_state.seek_acked() {
                             let available = consumer.slots();
@@ -290,47 +386,50 @@ fn build_stream(
                                 && let Ok(chunk) = consumer.read_chunk(available)
                             {
                                 chunk.commit_all();
+                                read_total += available as u64;
                             }
                         }
                         cb_state.ack_seek(epoch);
                     }
-                    data.fill(0.0);
-                    was_seeking = is_seeking;
+                    tap_writer.push(data);
                     return;
                 }
 
-                if was_seeking && !is_seeking {
-                    fade_remaining = fade_total;
-                }
-                was_seeking = is_seeking;
-
-                let target_gain = cb_state.volume_gain();
+                // Whole frames only: a frame the worker is mid-way through
+                // writing stays queued, so channels never swap.
                 let available = consumer.slots();
-                let to_read = available.min(data.len());
+                let to_read = available.min(data.len()) / output_channels * output_channels;
                 if to_read > 0
                     && let Ok(chunk) = consumer.read_chunk(to_read)
                 {
                     let (first, second) = chunk.as_slices();
+                    let mut env = fade_curve(fade);
                     for (i, &s) in first.iter().chain(second.iter()).enumerate() {
-                        let mut sample = s;
-                        if fade_remaining > 0 {
-                            let progress = 1.0 - (fade_remaining as f32 / fade_total as f32);
-                            sample *= progress;
-                            fade_remaining -= 1;
+                        if i % output_channels == 0 {
+                            if fade < 1.0 {
+                                fade = (fade + fade_in_step).min(1.0);
+                                env = fade_curve(fade);
+                            }
+                            current_gain += (target_gain - current_gain) * vol_coeff;
                         }
-                        current_gain += (target_gain - current_gain) * vol_coeff;
-                        // Boost above unity can push peaks past the DAC's ±1.0
-                        // range; hard-clip so the device (and the tap) only ever
-                        // see well-defined samples.
-                        sample = (sample * current_gain).clamp(-1.0, 1.0);
-                        data[i] = sample;
+                        data[i] = soft_clip(s * env * current_gain);
                     }
                     chunk.commit_all();
                 }
                 data[to_read..].fill(0.0);
+                read_total += to_read as u64;
+                if to_read < data.len() {
+                    // Underrun (or the end of the last track): whatever comes
+                    // next fades in instead of starting mid-waveform.
+                    fade = 0.0;
+                }
 
-                if to_read > 0 {
-                    cb_state.add_samples(to_read as u64);
+                // Past a gapless boundary, position restarts at the next track's
+                // samples read so far; until then it keeps counting the old tail.
+                match cb_state.cross_handoff(read_total) {
+                    Some(into_next) => cb_state.set_samples(into_next),
+                    None if to_read > 0 => cb_state.add_samples(to_read as u64),
+                    None => {}
                 }
 
                 tap_writer.push(data);
@@ -369,6 +468,49 @@ fn build_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fade_curve_is_smooth_and_exact_at_the_ends() {
+        assert_eq!(fade_curve(0.0), 0.0);
+        assert_eq!(fade_curve(1.0), 1.0);
+        let pts: Vec<f32> = (0..=1000).map(|i| fade_curve(i as f32 / 1000.0)).collect();
+        assert!(pts.windows(2).all(|w| w[1] >= w[0]), "monotonic");
+        // Flat ends: the first and last steps are far smaller than the middle one.
+        assert!(pts[1] - pts[0] < (pts[501] - pts[500]) / 100.0);
+        assert!(pts[1000] - pts[999] < (pts[501] - pts[500]) / 100.0);
+    }
+
+    #[test]
+    fn soft_clip_is_transparent_below_the_knee() {
+        for x in [0.0f32, 0.3, -0.5, 0.9, SOFT_KNEE, -SOFT_KNEE] {
+            assert_eq!(soft_clip(x), x);
+        }
+    }
+
+    #[test]
+    fn soft_clip_is_smooth_bounded_and_monotonic() {
+        let mut prev = soft_clip(-4.0);
+        let mut x = -4.0f32;
+        while x <= 4.0 {
+            let y = soft_clip(x);
+            assert!(y.abs() <= 1.0, "{x} -> {y} exceeds full scale");
+            assert!(y >= prev, "not monotonic at {x}");
+            // Slope never exceeds 1: no step anywhere, including at the knee.
+            assert!(y - prev <= 0.001 + 1e-6, "jump at {x}");
+            prev = y;
+            x += 0.001;
+        }
+        // Mild overshoot only rounds off a little; the old clamp flattened it.
+        assert!((soft_clip(1.02) - 0.9943).abs() < 1e-4);
+        assert_eq!(soft_clip(-1.02), -soft_clip(1.02));
+    }
+
+    #[test]
+    fn quietly_catches_and_resets() {
+        assert!(quietly(|| panic!("device gone")).is_err());
+        assert!(!QUIET.get());
+        assert_eq!(quietly(|| 1).unwrap(), 1);
+    }
 
     #[test]
     fn transient_stream_errors_do_not_rebuild() {

@@ -1,4 +1,8 @@
-use crate::{event::RebindReason, output::OutputControl, state::SharedState};
+use crate::{
+    event::RebindReason,
+    output::{OutputControl, quietly},
+    state::SharedState,
+};
 use cpal::traits::{DeviceTrait, HostTrait};
 use crossbeam_channel::Sender;
 use std::{
@@ -17,10 +21,12 @@ pub(crate) fn spawn(
     tick_duration: Duration,
     zombie_tick: u32,
 ) -> JoinHandle<()> {
+    // A zero tick would spin without ever checking for shutdown.
+    let tick_duration = tick_duration.max(TICK_SLICE);
     thread::spawn(move || {
         let mut brain = WatchdogBrain::new(
             state.callback_count(),
-            default_signature(),
+            quietly(default_signature).unwrap_or_default(),
             state.rebuild_generation(),
         );
 
@@ -34,7 +40,10 @@ pub(crate) fn spawn(
                 }
             }
 
-            if let Some(reason) = brain.tick(&state, default_signature(), zombie_tick)
+            // cpal can panic if the device vanishes mid-query. That must not end the
+            // watchdog; treat it as "no news" and ask again next tick.
+            let sig = quietly(default_signature).unwrap_or_else(|_| brain.last_sig.clone());
+            if let Some(reason) = brain.tick(&state, sig, zombie_tick)
                 && ctrl.send(OutputControl::Rebuild(reason)).is_err()
             {
                 return;

@@ -21,7 +21,8 @@ pub struct VoxConfig {
     ///
     /// Default: 4096
     pub tap_capacity: usize,
-    /// How often the watchdog polls for device loss and stream stalls.
+    /// How often the watchdog polls for device loss and stream stalls. At least
+    /// 50 ms; anything shorter is raised to that.
     ///
     /// Default: Duration::from_millis(200)
     pub watchdog_tick: Duration,

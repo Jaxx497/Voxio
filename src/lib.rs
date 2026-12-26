@@ -190,8 +190,9 @@ impl Vox {
             return Err(VoxError::FileOpen(input.to_string()));
         }
 
-        self.state.set_active(true);
+        self.state.queue_play();
         self.send(VoxCommand::Play(input.to_string()))
+            .inspect_err(|_| self.state.settle_plays(1))
     }
 
     /// Pauses playback.
@@ -232,6 +233,11 @@ impl Vox {
     /// track. Once a transition takes place the primed track is cleared, and
     /// starting a new track with [`play`](Self::play) also discards it.
     ///
+    /// If the current track finishes before the engine gets to this call, the
+    /// track can't be primed: a [`VoxEvent::Error`] with
+    /// [`VoxError::NotActive`] is emitted instead of
+    /// [`NextReady`](VoxEvent::NextReady).
+    ///
     /// # Errors
     ///
     /// Returns [`VoxError::NotActive`] if no track is playing or paused,
@@ -264,7 +270,8 @@ impl Vox {
     /// Sets the output volume on a perceptual scale, clamped to `0.0..=1.5`.
     ///
     /// `0.0` is silence, `1.0` is unity (unchanged), and values up to `1.5`
-    /// amplify (up to +7 dB; peaks past the output's range are hard-clipped). The
+    /// amplify (up to +7 dB; peaks near the output's range are soft-clipped). NaN is
+    /// ignored. The
     /// scale is perceptual — a square-law taper is applied internally so equal
     /// steps sound like equal loudness changes.
     ///
@@ -291,7 +298,7 @@ impl Vox {
 
     /// Returns `true` while a track is playing or paused.
     pub fn is_active(&self) -> bool {
-        self.state.is_active()
+        self.state.is_engaged()
     }
 
     /// Returns `true` while playback is paused.
@@ -641,6 +648,31 @@ mod tests {
     }
 
     #[test]
+    fn set_next_then_seek_past_end_in_one_batch_is_gapless() {
+        // Both commands land in the same worker batch: the queue must be applied
+        // before the seek, or the track ends with nothing to hand off to.
+        let (v, events) = fresh_vox();
+        v.play(LEGAL_FILE).unwrap();
+        await_event_ignoring_device(&events); // TrackStarted
+        thread::sleep(Duration::from_millis(300)); // worker parked in a full-ring push
+        v.set_next(LEGAL_FILE).unwrap();
+        v.seek_to(v.duration().as_secs_f64() + 1.0);
+
+        let seq: Vec<_> = (0..3).map(|_| await_event_ignoring_device(&events)).collect();
+        assert!(
+            matches!(
+                seq.as_slice(),
+                [
+                    Some(VoxEvent::NextReady { .. }),
+                    Some(VoxEvent::TrackEnded { reason: EndReason::EndOfStream, .. }),
+                    Some(VoxEvent::TrackStarted { reason: StartReason::Gapless, .. }),
+                ]
+            ),
+            "got {seq:?}"
+        );
+    }
+
+    #[test]
     fn seek_forward_5s() {
         let (v, events) = fresh_vox();
         v.play(LEGAL_FILE).unwrap();
@@ -873,6 +905,49 @@ mod tests {
     }
 
     #[test]
+    fn seek_queued_before_play_does_not_carry_over() {
+        // A seek on the old track coalesced into the same batch as a play must
+        // not be applied to the new track.
+        let (v, events) = fresh_vox();
+        v.play(LEGAL_FILE).unwrap();
+        await_event_ignoring_device(&events);
+        // Let the ring fill so the worker sits in a blocking push, where both
+        // commands queue up and land in one batch.
+        thread::sleep(Duration::from_millis(300));
+        v.seek_to(40.0);
+        v.play("tests/test_suite/part2.mp3").unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let pos = v.position().as_secs_f64();
+        assert!(
+            pos < 2.0,
+            "new track started at {pos:.2}s, inherited the seek"
+        );
+    }
+
+    #[test]
+    fn small_buffer_seek_keeps_playing() {
+        // A ring smaller than the seek prefill used to make prefill decode and
+        // discard the rest of the track, ending it on every seek.
+        let (v, events) = Vox::new_with_config(VoxConfig {
+            buffer_ms: 10,
+            ..Default::default()
+        })
+        .unwrap();
+        v.play(LEGAL_FILE).unwrap();
+        await_event_ignoring_device(&events);
+        v.seek_to(30.0);
+        thread::sleep(Duration::from_millis(400));
+        assert!(v.is_active(), "seek ended playback");
+        let pos = v.position().as_secs_f64();
+        // Loose: coarse seeks land a little early, and a 10 ms ring underruns on
+        // slow backends (position counts only real audio).
+        assert!(
+            (29.5..31.0).contains(&pos),
+            "position {pos:.2}s after seek to 30"
+        );
+    }
+
+    #[test]
     fn gapless_after_seek_resolves_next_duration() {
         // The `seeked` flag lives on the worker, not the decoder. A seek on the
         // first track must not leak into the gapless handoff, or the next track's
@@ -899,5 +974,53 @@ mod tests {
             "next track must reconcile after a seek-triggered gapless handoff \
              (seeked flag must reset); duration is {resolved}"
         );
+    }
+
+    #[test]
+    fn active_throughout_stop_then_play() {
+        let (v, _e) = fresh_vox();
+        for _ in 0..5 {
+            v.play(LEGAL_FILE).unwrap();
+            thread::sleep(Duration::from_millis(60));
+            v.stop();
+            v.play(LEGAL_FILE).unwrap();
+            let until = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < until {
+                assert!(v.is_active(), "went inactive with a play queued");
+            }
+        }
+        v.stop();
+        thread::sleep(Duration::from_millis(100));
+        assert!(!v.is_active(), "every play settled");
+    }
+
+    #[test]
+    fn seek_past_a_short_estimate_keeps_playing() {
+        // Estimated at a few seconds, really 10 s long.
+        let (v, _e) = fresh_vox();
+        v.play("tests/test_suite/headerless_vbr.mp3").unwrap();
+        v.seek_to(7.0);
+        let pos = await_seek(&v, 7.0);
+        assert!((pos - 7.0).abs() < 0.1, "position {pos}");
+        assert!(v.is_active());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while v.duration().as_secs_f64() < 9.5 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!((v.duration().as_secs_f64() - 10.0).abs() < 0.2, "scan corrects it");
+    }
+
+    #[test]
+    fn zero_watchdog_tick_still_shuts_down() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let config = VoxConfig {
+                watchdog_tick: Duration::ZERO,
+                ..Default::default()
+            };
+            drop(Vox::new_with_config(config).unwrap());
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(3)).is_ok(), "drop hung");
     }
 }
